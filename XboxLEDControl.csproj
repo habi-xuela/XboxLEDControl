@@ -9,4 +9,8 @@
     <AssemblyName>XboxLEDControl</AssemblyName>
     <RootNamespace>XboxLEDControl</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="header_controller.png" LogicalName="header_controller.png" />
+    <EmbeddedResource Include="xbox_logo.png" LogicalName="xbox_logo.png" />
+  </ItemGroup>
 </Project>

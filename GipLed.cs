@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -23,54 +24,52 @@ internal static class GipLed
     private const uint ErrorIoPending = 997;
     private const int HeaderSize = 20;
 
-    public static string Set(bool enabled)
+    /// <summary>
+    /// Devuelve los identificadores de los mandos que anuncia el controlador GIP,
+    /// ordenados para que su numeración en la interfaz sea estable.
+    /// </summary>
+    public static IReadOnlyList<ulong> Enumerate()
     {
-        using SafeFileHandle handle = CreateFile(
-            @"\\.\XboxGIP", GenericRead | GenericWrite, ShareRead | ShareWrite,
-            IntPtr.Zero, OpenExisting, FileAttributeNormal | FileFlagOverlapped, IntPtr.Zero);
-
-        if (handle.IsInvalid)
-            throw new Win32Exception(Marshal.GetLastWin32Error(),
-                "No se pudo abrir \\\\.\\XboxGIP. Comprueba que el controlador Xbox de Windows esté instalado.");
-
-        // Register this process as a listener for GIP device announcements.
-        DeviceIoControlOverlapped(handle, IoctlAddReenumerateCallerContext, 3000);
-
-        ulong? deviceId = null;
+        using SafeFileHandle handle = OpenAndRegister();
+        var ids = new List<ulong>();
         byte[] buffer = new byte[4096];
 
-        // Announcements are asynchronous; wait briefly for a connected controller.
-        for (int attempt = 0; attempt < 4 && deviceId is null; attempt++)
+        // Los anuncios son asíncronos: se lee hasta que dejan de llegar.
+        for (int attempt = 0; attempt < 6; attempt++)
         {
-            int count = ReadOverlapped(handle, buffer, 2500);
-            if (count < HeaderSize) continue;
-
-            // A read may contain one or more framed messages. The announce header
-            // begins with deviceId (8 bytes), then commandId at offset 8.
-            int offset = 0;
-            while (offset + HeaderSize <= count)
+            int count = ReadOverlapped(handle, buffer, ids.Count == 0 ? 2000 : 900);
+            if (count >= HeaderSize)
             {
-                ulong id = BitConverter.ToUInt64(buffer, offset);
-                byte command = buffer[offset + 8];
-                uint payloadLength = BitConverter.ToUInt32(buffer, offset + 12);
-                if ((command == 0x01 || command == 0x02) && id != 0)
-                {
-                    deviceId = id;
-                    break;
-                }
-
-                int packetLength = HeaderSize + checked((int)payloadLength);
-                if (packetLength < HeaderSize || offset + packetLength > count) break;
-                offset += packetLength;
+                ParseAnnouncements(buffer, count, ids);
+                continue;
             }
+            if (ids.Count > 0 || attempt >= 2) break; // silencio: ya no llegan más
         }
 
-        if (deviceId is null)
+        ids.Sort();
+        return ids;
+    }
+
+    /// <summary>Envía la orden de LED al mando con el identificador indicado.</summary>
+    public static string Set(bool enabled, ulong deviceId)
+    {
+        using SafeFileHandle handle = OpenAndRegister();
+        var seen = new List<ulong>();
+        byte[] buffer = new byte[4096];
+
+        // Espera al anuncio del mando elegido (no al primero que aparezca).
+        for (int attempt = 0; attempt < 4 && !seen.Contains(deviceId); attempt++)
+        {
+            int count = ReadOverlapped(handle, buffer, 2500);
+            if (count >= HeaderSize) ParseAnnouncements(buffer, count, seen);
+        }
+
+        if (!seen.Contains(deviceId))
             throw new TimeoutException(
-                "No llegó ningún anuncio de mando a Xbox GIP. Puede que el adaptador inalámbrico no publique el mando en esta interfaz, o que el mando esté apagado/no sincronizado.");
+                "El mando seleccionado no respondió. Puede que se haya apagado o desconectado; pulsa «Buscar mandos» y vuelve a intentarlo.");
 
         byte[] packet = new byte[23];
-        BitConverter.GetBytes(deviceId.Value).CopyTo(packet, 0);
+        BitConverter.GetBytes(deviceId).CopyTo(packet, 0);
         packet[8] = 0x0A;                 // GIP LED command
         packet[9] = 0x20;                 // internal client flag
         packet[10] = 1;                   // sequence
@@ -90,6 +89,53 @@ internal static class GipLed
             : "Orden de apagado enviada. Comprueba si el botón Xbox se ha apagado.";
     }
 
+    private static SafeFileHandle OpenAndRegister()
+    {
+        SafeFileHandle handle = CreateFile(
+            @"\\.\XboxGIP", GenericRead | GenericWrite, ShareRead | ShareWrite,
+            IntPtr.Zero, OpenExisting, FileAttributeNormal | FileFlagOverlapped, IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new Win32Exception(error,
+                "No se pudo abrir \\\\.\\XboxGIP. Comprueba que el controlador Xbox de Windows esté instalado.");
+        }
+
+        try
+        {
+            // Registra este proceso como oyente de los anuncios de dispositivos GIP.
+            DeviceIoControlOverlapped(handle, IoctlAddReenumerateCallerContext, 3000);
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Una lectura puede traer varios mensajes. La cabecera de un anuncio empieza por
+    /// el deviceId (8 bytes) y el commandId está en el desplazamiento 8.
+    /// </summary>
+    private static void ParseAnnouncements(byte[] buffer, int count, List<ulong> ids)
+    {
+        int offset = 0;
+        while (offset + HeaderSize <= count)
+        {
+            ulong id = BitConverter.ToUInt64(buffer, offset);
+            byte command = buffer[offset + 8];
+            uint payloadLength = BitConverter.ToUInt32(buffer, offset + 12);
+            if ((command == 0x01 || command == 0x02) && id != 0 && !ids.Contains(id))
+                ids.Add(id);
+
+            long packetLength = HeaderSize + (long)payloadLength;
+            if (offset + packetLength > count) break;
+            offset += (int)packetLength;
+        }
+    }
 
     private static void DeviceIoControlOverlapped(SafeFileHandle handle, uint code, int timeoutMs)
     {
